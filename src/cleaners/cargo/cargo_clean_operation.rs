@@ -413,7 +413,10 @@ pub async fn run_cargo_clean_plan(
 
     let captured_at = Timestamp::now().to_string();
 
-    let (plan_file_str, apply_command_hint) = if let Some(plan_path) = &request.plan_file {
+    let (plan_file_str, apply_command_hint) = if let Some(plan_path) = request
+        .plan_destination
+        .path_to_write(!measured_targets.is_empty())
+    {
         emit_progress(
             progress_tx.as_ref(),
             CleanProgressEvent::PhaseChanged(CleanPhase::WritingPlan),

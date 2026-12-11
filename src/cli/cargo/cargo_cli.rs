@@ -4,13 +4,16 @@ use crate::domain::CargoCleanRequest;
 use crate::domain::CargoCleanScope;
 use crate::domain::DeleteMode;
 use crate::domain::DriveLetter;
+use crate::domain::PlanDestination;
 use crate::logging_init::TerminalLoggingHandle;
+use crate::paths::CacheHome;
 use crate::ui::run_cargo_clean_with_inline_ui;
 use arbitrary::Arbitrary;
 use eyre::Result;
 use eyre::bail;
 use facet::Facet;
 use figue::{self as args};
+use std::path::Path;
 use std::path::PathBuf;
 use teamy_cancellation::CancellationScope;
 
@@ -18,7 +21,8 @@ use teamy_cancellation::CancellationScope;
 ///
 /// Inspects only recognized Cargo-toolchain and rust-analyzer artifacts inside each `target/`
 /// directory, preserving unrelated files or scratch folders and emitting a reviewable
-/// `teamy-mover` `DeletePlanV2` when `--plan-file` is supplied.
+/// `teamy-mover` `DeletePlanV2` (by default under the `teamy-clean` cache directory, or at
+/// `--plan-file <path>`; pass `--no-plan` for a pure read-only summary without writing a file).
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
 #[facet(rename_all = "kebab-case")]
 #[expect(
@@ -34,10 +38,17 @@ pub struct CargoArgs {
     #[facet(args::named, default)]
     pub path: Vec<String>,
 
-    /// Optional destination path for the generated `teamy-mover` `DeletePlanV2` JSON file.
+    /// Destination path for the generated `teamy-mover` `DeletePlanV2` JSON file.
+    ///
+    /// When omitted (and `--no-plan` is not set), writes a timestamped plan file under the
+    /// `teamy-clean` cache directory (`<cache>/plans/`).
     #[facet(args::named)]
     #[arbitrary(default)]
     pub plan_file: Option<String>,
+
+    /// Do not write a `teamy-mover` delete plan file (pure read-only scan).
+    #[facet(args::named, default)]
+    pub no_plan: bool,
 
     /// Deletion mode written into the generated plan (`permanent` by default, or `recycle-bin`).
     #[facet(args::named, default)]
@@ -95,8 +106,26 @@ impl CargoArgs {
     ///
     /// # Errors
     /// Returns an error if no scope (`--drive` or `--path`) is given, a drive letter is invalid,
-    /// or `--scope profile` is used without `--profile`.
+    /// `--scope profile` is used without `--profile`, `--no-plan` is combined with `--plan-file`,
+    /// or the default cache directory cannot be resolved.
     pub fn into_request(self) -> Result<CargoCleanRequest> {
+        let default_cache = if !self.no_plan && self.plan_file.is_none() {
+            Some(CacheHome::resolve()?.0)
+        } else {
+            None
+        };
+        self.into_request_with_cache_dir(default_cache.as_deref())
+    }
+
+    /// Validate CLI syntax into a typed [`CargoCleanRequest`] using an explicit optional default
+    /// cache directory for auto-generated plan paths.
+    ///
+    /// # Errors
+    /// Returns an error if arguments are invalid or contradictory.
+    pub fn into_request_with_cache_dir(
+        self,
+        default_cache_dir: Option<&Path>,
+    ) -> Result<CargoCleanRequest> {
         let mut drives = Vec::with_capacity(self.drive.len());
         for raw in &self.drive {
             let drive = DriveLetter::parse(raw)?;
@@ -113,6 +142,20 @@ impl CargoArgs {
         {
             bail!("`--scope profile` requires `--profile <name>`");
         }
+        if self.no_plan && self.plan_file.is_some() {
+            bail!("cannot combine `--no-plan` with `--plan-file`");
+        }
+
+        let plan_destination = if self.no_plan {
+            PlanDestination::Disabled
+        } else if let Some(explicit) = self.plan_file {
+            PlanDestination::Explicit(PathBuf::from(explicit))
+        } else {
+            let cache_dir = default_cache_dir.ok_or_else(|| {
+                eyre::eyre!("could not resolve cache directory for default plan output")
+            })?;
+            PlanDestination::cache_default_for_cargo(cache_dir, &drives, &paths)
+        };
 
         Ok(CargoCleanRequest {
             drives,
@@ -124,7 +167,7 @@ impl CargoArgs {
             include_ecosystem: !self.no_ecosystem,
             exclude_substrings: self.exclude,
             min_size_bytes: self.min_size,
-            plan_file: self.plan_file.map(PathBuf::from),
+            plan_destination,
             mode: self.mode,
             force_overwrite_plan: self.force,
             use_mft_daemon: self.use_mft_daemon,

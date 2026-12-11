@@ -1,6 +1,7 @@
 use super::cargo_clean_scope::CargoCleanScope;
 use super::delete_mode::DeleteMode;
 use super::drive_letter::DriveLetter;
+use super::plan_destination::PlanDestination;
 use std::path::PathBuf;
 
 /// Validated domain request for `teamy-clean cargo`.
@@ -19,7 +20,7 @@ pub struct CargoCleanRequest {
     pub include_ecosystem: bool,
     pub exclude_substrings: Vec<String>,
     pub min_size_bytes: u64,
-    pub plan_file: Option<PathBuf>,
+    pub plan_destination: PlanDestination,
     pub mode: DeleteMode,
     pub force_overwrite_plan: bool,
     pub use_mft_daemon: bool,

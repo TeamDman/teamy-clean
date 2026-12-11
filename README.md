@@ -11,11 +11,14 @@ Scaffolded from `TeamDman/teamy-rust-cli` at revision `b8dd9d6014c2e7bfb803d113b
 ## Usage
 
 ```powershell
-# Plan cleanup of Cargo targets across drive G:
+# Plan cleanup of Cargo targets across drive G: (writes a timestamped plan under the cache dir)
+teamy-clean cargo --drive G
+
+# Or choose an explicit plan path (or pass --no-plan for a pure read-only summary):
 teamy-clean cargo --drive G --plan-file cargo-clean.plan.json
 
-# Review the summary, then apply with teamy-mover:
-teamy-mover delete apply --plan-file cargo-clean.plan.json
+# Review the summary, then apply with the printed teamy-mover command:
+teamy-mover delete apply --plan-file "<printed-plan-path>"
 ```
 
 ## Environment Variables

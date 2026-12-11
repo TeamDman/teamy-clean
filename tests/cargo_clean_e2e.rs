@@ -11,6 +11,7 @@ use teamy_clean::domain::CargoCleanRequest;
 use teamy_clean::domain::CargoCleanScope;
 use teamy_clean::domain::DeleteMode;
 use teamy_clean::domain::DriveLetter;
+use teamy_clean::domain::PlanDestination;
 use teamy_clean::domain::SkippedCandidateReason;
 use teamy_clean::mover_plan::DELETE_PLAN_V2;
 use teamy_clean::mover_plan::DeleteActionV2;
@@ -313,7 +314,7 @@ fn cargo_clean_deduplicates_nested_cross_target_tags_and_honors_doc_scope() {
         include_ecosystem: true,
         exclude_substrings: Vec::new(),
         min_size_bytes: 0,
-        plan_file: None,
+        plan_destination: PlanDestination::Disabled,
         mode: DeleteMode::Permanent,
         force_overwrite_plan: false,
         use_mft_daemon: false,
@@ -476,4 +477,94 @@ fn mft_discovery_streams_candidates_and_propagates_nonzero_exit() {
         err.to_string().contains("simulated index missing"),
         "expected stderr message in error: {err:#}"
     );
+}
+
+#[test]
+fn cargo_clean_defaults_to_cache_plan_file_and_supports_no_plan() {
+    let temp = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    let repo = temp.path().join("auto-plan-repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"auto-plan-repo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let target = repo.join("target");
+    write_cargo_tag(&target);
+    fs::create_dir_all(target.join("debug")).unwrap();
+    fs::write(target.join("debug").join("artifact.bin"), b"auto-plan").unwrap();
+
+    // 1. Omitting `--plan-file` writes a timestamped plan under `TEAMY_CLEAN_CACHE_DIR/plans/`
+    //    and prints the `Apply with:` hint.
+    let auto_out = Command::new(env!("CARGO_BIN_EXE_teamy-clean"))
+        .env("TEAMY_CLEAN_CACHE_DIR", cache_dir.path())
+        .args(["--output-format", "json", "cargo", "--path"])
+        .arg(temp.path())
+        .arg("--no-ui")
+        .output()
+        .expect("failed running teamy-clean with default cache plan");
+    assert!(
+        auto_out.status.success(),
+        "teamy-clean failed: {}",
+        String::from_utf8_lossy(&auto_out.stderr)
+    );
+    let report: CargoCleanReport =
+        facet_json::from_str(&String::from_utf8(auto_out.stdout).unwrap()).unwrap();
+    let plan_path_str = report
+        .plan_file
+        .as_deref()
+        .expect("default run should populate plan_file");
+    let plan_path = Path::new(plan_path_str);
+    assert!(
+        plan_path.is_file(),
+        "default plan file should exist on disk"
+    );
+    assert!(
+        plan_path.starts_with(cache_dir.path().join("plans")),
+        "expected plan inside cache/plans, got: {}",
+        plan_path.display()
+    );
+    let hint = report
+        .apply_command_hint
+        .as_deref()
+        .expect("default run should populate apply_command_hint");
+    assert!(hint.contains("teamy-mover delete apply --plan-file"));
+    assert!(hint.contains(plan_path_str));
+    let parsed_plan: DeletePlanV2 =
+        facet_json::from_str(&fs::read_to_string(plan_path).unwrap()).unwrap();
+    assert_eq!(parsed_plan.version, DELETE_PLAN_V2);
+    assert_eq!(parsed_plan.roots.len(), 1);
+
+    // 2. Passing `--no-plan` writes no plan file and leaves `plan_file` and hint null.
+    let no_plan_cache = TempDir::new().unwrap();
+    let no_plan_out = Command::new(env!("CARGO_BIN_EXE_teamy-clean"))
+        .env("TEAMY_CLEAN_CACHE_DIR", no_plan_cache.path())
+        .args(["--output-format", "json", "cargo", "--path"])
+        .arg(temp.path())
+        .arg("--no-plan")
+        .arg("--no-ui")
+        .output()
+        .expect("failed running teamy-clean with --no-plan");
+    assert!(no_plan_out.status.success());
+    let no_plan_report: CargoCleanReport =
+        facet_json::from_str(&String::from_utf8(no_plan_out.stdout).unwrap()).unwrap();
+    assert_eq!(no_plan_report.plan_file, None);
+    assert_eq!(no_plan_report.apply_command_hint, None);
+    assert!(!no_plan_cache.path().join("plans").exists());
+
+    // 3. Combining `--no-plan` and `--plan-file` fails fast.
+    let conflict = Command::new(env!("CARGO_BIN_EXE_teamy-clean"))
+        .args([
+            "cargo",
+            "--path",
+            &temp.path().display().to_string(),
+            "--no-plan",
+            "--plan-file",
+            &temp.path().join("conflict.plan.json").display().to_string(),
+            "--no-ui",
+        ])
+        .output()
+        .expect("failed running conflicting flags");
+    assert!(!conflict.status.success());
 }
