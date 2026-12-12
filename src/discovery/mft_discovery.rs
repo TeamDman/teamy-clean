@@ -17,11 +17,59 @@ use tracing::debug;
 /// # Errors
 /// Returns an error if `teamy-mft` cannot be spawned, exits non-zero, returns unreadable output,
 /// or cancellation is requested.
+pub async fn discover_cachedir_tags_via_mft(
+    drives: &[DriveLetter],
+    use_daemon: bool,
+    mft_profile: Option<&str>,
+    mft_binary_override: Option<&Path>,
+    cancellation: &CancellationScope,
+    on_candidate: impl FnMut(PathBuf),
+) -> Result<Vec<PathBuf>> {
+    discover_exact_filename_via_mft(
+        "<cachedir.tag>",
+        drives,
+        use_daemon,
+        mft_profile,
+        mft_binary_override,
+        cancellation,
+        on_candidate,
+    )
+    .await
+}
+
+/// Discover `Cargo.toml` manifest paths across one or more Windows drives via `teamy-mft` so
+/// sibling `target/` directories missing `CACHEDIR.TAG` (or created after the static MFT index
+/// snapshot) are still discovered reliably.
+///
+/// # Errors
+/// Returns an error if `teamy-mft` cannot be spawned, exits non-zero, returns unreadable output,
+/// or cancellation is requested.
+pub async fn discover_cargo_manifests_via_mft(
+    drives: &[DriveLetter],
+    use_daemon: bool,
+    mft_profile: Option<&str>,
+    mft_binary_override: Option<&Path>,
+    cancellation: &CancellationScope,
+    on_candidate: impl FnMut(PathBuf),
+) -> Result<Vec<PathBuf>> {
+    discover_exact_filename_via_mft(
+        "<cargo.toml>",
+        drives,
+        use_daemon,
+        mft_profile,
+        mft_binary_override,
+        cancellation,
+        on_candidate,
+    )
+    .await
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "procedural cancellation-aware streaming reader for teamy-mft subprocess stdout and stderr"
 )]
-pub async fn discover_cachedir_tags_via_mft(
+async fn discover_exact_filename_via_mft(
+    query: &str,
     drives: &[DriveLetter],
     use_daemon: bool,
     mft_profile: Option<&str>,
@@ -39,7 +87,7 @@ pub async fn discover_cachedir_tags_via_mft(
     let mut command = Command::new(&binary);
     command
         .arg("query")
-        .arg("<cachedir.tag>")
+        .arg(query)
         .arg("--drive")
         .arg(&drive_pattern)
         .arg("--density")
@@ -58,10 +106,11 @@ pub async fn discover_cachedir_tags_via_mft(
 
     debug!(
         binary = %binary.display(),
+        query,
         drives = %drive_pattern,
         use_daemon,
         ?mft_profile,
-        "Spawning teamy-mft query for CACHEDIR.TAG candidates"
+        "Spawning teamy-mft query for Cargo cleanup candidates"
     );
 
     let mut child = command.spawn().with_context(|| {

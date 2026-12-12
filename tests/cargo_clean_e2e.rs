@@ -568,3 +568,130 @@ fn cargo_clean_defaults_to_cache_plan_file_and_supports_no_plan() {
         .expect("failed running conflicting flags");
     assert!(!conflict.status.success());
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end test covering tagless Cargo recovery, scratch preservation, non-Cargo exclusion, and teamy-mover apply"
+)]
+fn cargo_clean_recovers_tagless_sibling_target_with_cargo_markers_and_ignores_non_cargo_target() {
+    let temp = TempDir::new().unwrap();
+
+    // 1. Tagless Cargo target (e.g. `target/` existed before Cargo ran so `CACHEDIR.TAG` was
+    //    skipped): has sibling `Cargo.toml`, `debug/{build,incremental}`, `flycheck0`, and `tmp`.
+    let tagless_repo = temp.path().join("tagless-cargo");
+    fs::create_dir_all(tagless_repo.join("src")).unwrap();
+    fs::write(
+        tagless_repo.join("Cargo.toml"),
+        "[package]\nname = \"tagless-cargo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let tagless_target = tagless_repo.join("target");
+    fs::create_dir_all(tagless_target.join("debug").join("build")).unwrap();
+    fs::create_dir_all(tagless_target.join("debug").join("incremental")).unwrap();
+    fs::write(
+        tagless_target.join("debug").join("app.pdb"),
+        vec![0xAB_u8; 2048],
+    )
+    .unwrap();
+    fs::create_dir_all(tagless_target.join("flycheck0")).unwrap();
+    fs::write(tagless_target.join("flycheck0").join("stderr"), b"ok").unwrap();
+    fs::create_dir_all(tagless_target.join("tmp")).unwrap();
+
+    // 2. Tagless Cargo target with an unrecognized scratch folder inside `target/` -> cleans
+    //    `debug/` while preserving `relax-tool/notes.md` and `target/`.
+    let tagless_scratch_repo = temp.path().join("tagless-scratch");
+    fs::create_dir_all(&tagless_scratch_repo).unwrap();
+    fs::write(
+        tagless_scratch_repo.join("Cargo.toml"),
+        "[package]\nname = \"tagless-scratch\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let scratch_target = tagless_scratch_repo.join("target");
+    fs::create_dir_all(scratch_target.join("debug").join("deps")).unwrap();
+    fs::write(
+        scratch_target.join("debug").join("deps").join("a.rlib"),
+        b"lib",
+    )
+    .unwrap();
+    fs::create_dir_all(scratch_target.join("relax-tool")).unwrap();
+    fs::write(
+        scratch_target.join("relax-tool").join("notes.md"),
+        b"keep scratch",
+    )
+    .unwrap();
+
+    // 3. Crate with sibling `Cargo.toml` whose `target/` holds only non-Cargo outputs
+    //    (`app_icons/`, `capture/`) -> must be ignored completely!
+    let custom_target_repo = temp.path().join("custom-target-crate");
+    fs::create_dir_all(&custom_target_repo).unwrap();
+    fs::write(
+        custom_target_repo.join("Cargo.toml"),
+        "[package]\nname = \"custom-target-crate\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let custom_target = custom_target_repo.join("target");
+    fs::create_dir_all(custom_target.join("app_icons")).unwrap();
+    fs::write(custom_target.join("app_icons").join("icon.png"), b"png").unwrap();
+    fs::create_dir_all(custom_target.join("capture")).unwrap();
+
+    let plan_file = temp.path().join("tagless.plan.json");
+    let out = Command::new(env!("CARGO_BIN_EXE_teamy-clean"))
+        .args(["--output-format", "json", "cargo", "--path"])
+        .arg(temp.path())
+        .arg("--plan-file")
+        .arg(&plan_file)
+        .arg("--no-ui")
+        .output()
+        .expect("failed running teamy-clean");
+    assert!(
+        out.status.success(),
+        "teamy-clean failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let report: CargoCleanReport =
+        facet_json::from_str(&String::from_utf8(out.stdout).unwrap()).unwrap();
+    assert_eq!(report.totals.cleanable_targets, 2);
+
+    let clean = report
+        .targets
+        .iter()
+        .find(|t| t.label == "tagless-cargo")
+        .expect("tagless-cargo should be discovered");
+    assert!(clean.will_remove_target_root);
+
+    let scratch = report
+        .targets
+        .iter()
+        .find(|t| t.label == "tagless-scratch")
+        .expect("tagless-scratch should be discovered");
+    assert!(!scratch.will_remove_target_root);
+    assert_eq!(scratch.preserved_entries.len(), 1);
+    assert_eq!(scratch.preserved_entries[0].relative_path, "relax-tool");
+
+    assert!(
+        !report
+            .targets
+            .iter()
+            .any(|t| t.label == "custom-target-crate"),
+        "non-Cargo target directory must not be cleaned"
+    );
+
+    if let Some(mover_bin) = teamy_mover_binary() {
+        let apply = Command::new(mover_bin)
+            .args(["--output-format", "json", "delete", "apply", "--plan-file"])
+            .arg(&plan_file)
+            .output()
+            .expect("failed running teamy-mover delete apply");
+        assert!(apply.status.success());
+
+        assert!(!tagless_target.exists());
+        assert!(!scratch_target.join("debug").exists());
+        assert_eq!(
+            fs::read(scratch_target.join("relax-tool").join("notes.md")).unwrap(),
+            b"keep scratch"
+        );
+        assert!(custom_target.join("app_icons").join("icon.png").is_file());
+    }
+}

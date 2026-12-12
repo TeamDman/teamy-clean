@@ -2,14 +2,18 @@ use super::cachedir_tag::CargoCachedirTagValidation;
 use super::cachedir_tag::validate_cargo_cachedir_tag;
 use super::cargo_lock_probe::ActiveBuildLockStatus;
 use super::cargo_lock_probe::probe_active_cargo_locks;
+use super::cargo_manifest_info::CargoManifestInfo;
 use super::cargo_target_classifier::MeasuredCargoTarget;
 use super::cargo_target_classifier::classify_and_measure_cargo_target;
+use super::cargo_target_classifier::has_verified_tagless_cargo_target_markers;
 use super::cargo_target_classifier::strip_verbatim_prefix;
 use super::clean_progress_event::CleanPhase;
 use super::clean_progress_event::CleanProgressEvent;
 use crate::command_timing::CommandTimer;
 use crate::discovery::discover_cachedir_tags_via_mft;
-use crate::discovery::discover_cachedir_tags_via_walk;
+use crate::discovery::discover_cargo_candidates_via_walk;
+use crate::discovery::discover_cargo_manifests_via_mft;
+use crate::discovery::is_reparse_point;
 use crate::discovery::normalize_path_key;
 use crate::domain::CARGO_CLEAN_REPORT_V1;
 use crate::domain::CargoCleanReport;
@@ -31,6 +35,7 @@ use eyre::bail;
 use jiff::Timestamp;
 use std::collections::HashSet;
 use std::env;
+use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -68,6 +73,7 @@ pub async fn run_cargo_clean_plan(
     );
 
     let mut discovered_tags: Vec<PathBuf> = Vec::new();
+    let mut discovered_manifests: Vec<PathBuf> = Vec::new();
     let mut providers: Vec<String> = Vec::new();
 
     if !request.drives.is_empty() {
@@ -99,6 +105,17 @@ pub async fn run_cargo_clean_plan(
         )
         .await?;
         discovered_tags.extend(mft_hits);
+
+        let manifest_hits = discover_cargo_manifests_via_mft(
+            &request.drives,
+            request.use_mft_daemon,
+            request.mft_profile.as_deref(),
+            request.mft_binary_override.as_deref(),
+            cancellation,
+            |_path| {},
+        )
+        .await?;
+        discovered_manifests.extend(manifest_hits);
     }
 
     if !request.paths.is_empty() {
@@ -109,7 +126,7 @@ pub async fn run_cargo_clean_plan(
         let base_count = discovered_tags.len() as u64;
         let walk_hits = tokio::task::spawn_blocking(move || {
             let mut local_count = base_count;
-            discover_cachedir_tags_via_walk(&paths, &walk_scope, |_path| {
+            discover_cargo_candidates_via_walk(&paths, &walk_scope, |_path| {
                 local_count = local_count.saturating_add(1);
                 if local_count.is_multiple_of(8) || local_count == 1 {
                     emit_progress(
@@ -123,7 +140,8 @@ pub async fn run_cargo_clean_plan(
         })
         .await
         .map_err(|err| eyre::eyre!("filesystem walk worker panicked: {err}"))??;
-        discovered_tags.extend(walk_hits);
+        discovered_tags.extend(walk_hits.cachedir_tags);
+        discovered_manifests.extend(walk_hits.cargo_manifests);
     }
 
     let discovered_tags_total = discovered_tags.len() as u64;
@@ -136,8 +154,9 @@ pub async fn run_cargo_clean_plan(
     timer.checkpoint("discovery complete");
     info!(
         discovered_tags = discovered_tags_total,
+        discovered_manifests = discovered_manifests.len(),
         provider = %providers.join("+"),
-        "CACHEDIR.TAG discovery complete"
+        "Candidate discovery complete"
     );
 
     emit_progress(
@@ -158,6 +177,7 @@ pub async fn run_cargo_clean_plan(
         .collect();
 
     let mut seen_tag_keys: HashSet<String> = HashSet::new();
+    let mut seen_target_keys: HashSet<String> = HashSet::new();
     let mut skipped: Vec<SkippedCandidate> = Vec::new();
     let mut valid_target_dirs: Vec<PathBuf> = Vec::new();
 
@@ -210,10 +230,14 @@ pub async fn run_cargo_clean_plan(
         match validate_cargo_cachedir_tag(&tag_path) {
             CargoCachedirTagValidation::ValidCargoTag => {
                 if let Some(parent_dir) = tag_path.parent() {
+                    seen_target_keys.insert(normalize_path_key(parent_dir));
                     valid_target_dirs.push(parent_dir.to_path_buf());
                 }
             }
             CargoCachedirTagValidation::NonCargoTag { first_comment } => {
+                if let Some(parent_dir) = tag_path.parent() {
+                    seen_target_keys.insert(normalize_path_key(parent_dir));
+                }
                 debug!(path = %display_path, ?first_comment, "Skipping non-Cargo CACHEDIR.TAG");
                 skipped.push(SkippedCandidate {
                     path: display_path,
@@ -222,11 +246,104 @@ pub async fn run_cargo_clean_plan(
                 });
             }
             CargoCachedirTagValidation::InvalidOrUnreadable(detail) => {
-                skipped.push(SkippedCandidate {
-                    path: display_path,
-                    reason: SkippedCandidateReason::MissingOrUnreadable,
-                    detail: Some(detail),
-                });
+                // If `CACHEDIR.TAG` itself is missing (`os error 2`) while its enclosing `target/`
+                // directory still exists beside a `Cargo.toml` with strong Cargo build markers,
+                // recover it directly instead of reporting a stale missing-tag skip.
+                let recovered_tagless = fs::symlink_metadata(&tag_path).is_err()
+                    && tag_path.parent().is_some_and(|parent_dir| {
+                        parent_dir.parent().is_some_and(|repo_root| {
+                            let manifest_path = repo_root.join("Cargo.toml");
+                            if !manifest_path.is_file() {
+                                return false;
+                            }
+                            let manifest_info = CargoManifestInfo::load_best_effort(&manifest_path);
+                            has_verified_tagless_cargo_target_markers(
+                                parent_dir,
+                                manifest_info.as_ref(),
+                                request.include_ecosystem,
+                            )
+                        })
+                    });
+                if recovered_tagless && let Some(parent_dir) = tag_path.parent() {
+                    debug!(
+                        target = %parent_dir.display(),
+                        "Recovered tagless Cargo target directory via sibling Cargo.toml and build markers"
+                    );
+                    seen_target_keys.insert(normalize_path_key(parent_dir));
+                    valid_target_dirs.push(parent_dir.to_path_buf());
+                } else {
+                    skipped.push(SkippedCandidate {
+                        path: display_path,
+                        reason: SkippedCandidateReason::MissingOrUnreadable,
+                        detail: Some(detail),
+                    });
+                }
+            }
+        }
+    }
+
+    // Inspect sibling `<repo>/target` directories from discovered `Cargo.toml` manifests to catch
+    // Cargo target dirs whose `CACHEDIR.TAG` was never created (Cargo skips creating it when
+    // `target/` already existed) or was created after the static MFT snapshot.
+    for manifest_path in discovered_manifests {
+        cancellation.bail_if_cancelled()?;
+        let manifest_key = normalize_path_key(&manifest_path);
+        if is_recycle_bin_or_system_path(&manifest_key) {
+            continue;
+        }
+        if let Some(cargo_home) = &cargo_home_key {
+            let inside_cargo_home = path_is_inside(&manifest_key, cargo_home);
+            let explicitly_requested = explicit_path_keys
+                .iter()
+                .any(|explicit| path_is_inside(explicit, cargo_home));
+            if inside_cargo_home && !explicitly_requested {
+                continue;
+            }
+        }
+        if exclude_lower
+            .iter()
+            .any(|needle| !needle.is_empty() && manifest_key.contains(needle.as_str()))
+        {
+            continue;
+        }
+
+        let Some(repo_root) = manifest_path.parent() else {
+            continue;
+        };
+        let target_dir = repo_root.join("target");
+        let target_key = normalize_path_key(&target_dir);
+        if !seen_target_keys.insert(target_key) {
+            continue;
+        }
+
+        let Ok(meta) = fs::symlink_metadata(&target_dir) else {
+            continue;
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() || is_reparse_point(&meta) {
+            continue;
+        }
+
+        let tag_path = target_dir.join("CACHEDIR.TAG");
+        if fs::symlink_metadata(&tag_path).is_ok() {
+            if validate_cargo_cachedir_tag(&tag_path) == CargoCachedirTagValidation::ValidCargoTag {
+                debug!(
+                    target = %target_dir.display(),
+                    "Discovered live Cargo target via sibling Cargo.toml"
+                );
+                valid_target_dirs.push(target_dir);
+            }
+        } else {
+            let manifest_info = CargoManifestInfo::load_best_effort(&manifest_path);
+            if has_verified_tagless_cargo_target_markers(
+                &target_dir,
+                manifest_info.as_ref(),
+                request.include_ecosystem,
+            ) {
+                debug!(
+                    target = %target_dir.display(),
+                    "Discovered tagless Cargo target via sibling Cargo.toml and build markers"
+                );
+                valid_target_dirs.push(target_dir);
             }
         }
     }

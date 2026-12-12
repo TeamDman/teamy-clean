@@ -503,6 +503,89 @@ fn classify_cross_target_subdir(
     Ok(())
 }
 
+/// Return `true` when `target_dir` (which lacks a `CACHEDIR.TAG` file) contains unambiguous
+/// Cargo-toolchain build markers: root `.rustc_info.json`/`.rustc-info.json`/`.cargo-lock`, a
+/// verified Cargo profile directory (`debug/`, `release/`, or custom `[profile.<name>]` dir
+/// containing Cargo internals such as `build/`, `deps/`, `incremental/`, `.fingerprint/`, or
+/// `.cargo-*lock`), a cross-target Cargo directory, or (when `include_ecosystem` is enabled) a
+/// verified `rust-analyzer` / `flycheck*` directory.
+///
+/// Used only when a sibling `Cargo.toml` exists and `CACHEDIR.TAG` is absent (for example when
+/// Cargo skipped creating `CACHEDIR.TAG` because `target/` already existed on disk, per
+/// `rust-lang/cargo` `crates/cargo-util/src/paths.rs:721-725`).
+#[must_use]
+pub fn has_verified_tagless_cargo_target_markers(
+    target_dir: &Path,
+    manifest_info: Option<&CargoManifestInfo>,
+    include_ecosystem: bool,
+) -> bool {
+    let Ok(dir_meta) = fs::symlink_metadata(target_dir) else {
+        return false;
+    };
+    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() || is_reparse_point(&dir_meta) {
+        return false;
+    }
+    if fs::symlink_metadata(target_dir.join("CACHEDIR.TAG")).is_ok() {
+        return false;
+    }
+
+    let custom_profiles: Vec<String> =
+        manifest_info.map_or_default(|info| info.custom_profile_dir_names.clone());
+
+    let Ok(entries) = fs::read_dir(target_dir) else {
+        return false;
+    };
+
+    for entry in entries.flatten() {
+        let child_path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&child_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || is_reparse_point(&meta) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if meta.is_file() && is_cargo_root_metadata_file(&name) {
+            return true;
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+
+        let lower = name.to_ascii_lowercase();
+        let is_profile_name = lower == "debug"
+            || lower == "release"
+            || custom_profiles
+                .iter()
+                .any(|declared| declared.eq_ignore_ascii_case(&name));
+        if (is_profile_name && has_cargo_profile_markers(&child_path))
+            || has_cargo_profile_lock_marker(&child_path)
+        {
+            return true;
+        }
+
+        let nested_tag = child_path.join("CACHEDIR.TAG");
+        if nested_tag.is_file()
+            && validate_cargo_cachedir_tag(&nested_tag) == CargoCachedirTagValidation::ValidCargoTag
+        {
+            return true;
+        }
+        if name.contains('-') && looks_like_cargo_cross_target(&child_path) {
+            return true;
+        }
+
+        if include_ecosystem
+            && (is_rust_analyzer_flycheck_dir(&lower, &child_path)
+                || ((lower == "rust-analyzer" || lower == "rls")
+                    && looks_like_cargo_dir(&child_path)))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
 fn classify_cargo_dir(
     name: &str,
     path: &Path,
@@ -774,5 +857,41 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn tagless_cargo_target_marker_check_accepts_cargo_profiles_and_rejects_non_cargo_dirs() {
+        let temp = TempDir::new().unwrap();
+
+        // 1. Tagless Cargo target (like Cloud-Terrastodon when Cargo skipped CACHEDIR.TAG).
+        let cargo_target = temp.path().join("cargo-repo").join("target");
+        fs::create_dir_all(cargo_target.join("debug").join("build")).unwrap();
+        fs::create_dir_all(cargo_target.join("debug").join("incremental")).unwrap();
+        fs::create_dir_all(cargo_target.join("tmp")).unwrap();
+        assert!(has_verified_tagless_cargo_target_markers(
+            &cargo_target,
+            None,
+            true
+        ));
+
+        // 2. Non-Cargo directory named `target` containing custom outputs (`app_icons`, `capture`).
+        let non_cargo_target = temp.path().join("other-repo").join("target");
+        fs::create_dir_all(non_cargo_target.join("app_icons")).unwrap();
+        fs::create_dir_all(non_cargo_target.join("capture")).unwrap();
+        assert!(!has_verified_tagless_cargo_target_markers(
+            &non_cargo_target,
+            None,
+            true
+        ));
+
+        // 3. Only `tmp/` + agent scratch (no strong Cargo markers) must NOT trigger.
+        let scratch_only = temp.path().join("scratch-only").join("target");
+        fs::create_dir_all(scratch_only.join("relax-tool")).unwrap();
+        fs::create_dir_all(scratch_only.join("tmp")).unwrap();
+        assert!(!has_verified_tagless_cargo_target_markers(
+            &scratch_only,
+            None,
+            true
+        ));
     }
 }
